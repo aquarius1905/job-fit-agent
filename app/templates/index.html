@@ -11,6 +11,19 @@
 
 {% if public_mode %}
 <section class="card" id="demo-card">
+  <h2>作者の実績</h2>
+  <p class="muted">2026年8〜11月に、作者が実際に応募を検討した案件60件をこのツールで判定し、その後の選考結果と突き合わせました。</p>
+  <table class="skill-table">
+    <thead>
+      <tr><th>選考結果</th><th>件数</th><th>平均スコア</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><span class="outcome-badge accepted">オファー</span></td><td>5件</td><td>60点</td></tr>
+      <tr><td><span class="outcome-badge meeting-declined">商談で見送り</span></td><td>6件</td><td>56点</td></tr>
+      <tr><td><span class="outcome-badge rejected">書類選考で見送り</span></td><td>34件</td><td>49点</td></tr>
+    </tbody>
+  </table>
+  <p class="muted">オファーが出た案件ほどスコアが高い傾向がありました。ただし、78点でも書類選考で見送られた案件があり、スコアは合否を保証するものではありません。</p>
   <p class="muted">自分のスキルシートを登録する前に、サンプルデータでどんな結果が出るか試せます。プロフィール登録済みの方は下のフォームからどうぞ。</p>
   <button type="button" id="demo-btn">サンプルで試す（登録不要）</button>
 </section>
