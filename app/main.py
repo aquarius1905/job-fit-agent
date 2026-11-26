@@ -324,9 +324,7 @@ def _build_history_view(
         fit_score = e["evaluation"]["fit_score"]
         if min_bound is not None and fit_score < min_bound:
             return False
-        if max_bound is not None and fit_score > max_bound:
-            return False
-        return True
+        return max_bound is None or fit_score <= max_bound
 
     entries = [e for e in entries if _matches(e)]
 
