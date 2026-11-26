@@ -90,8 +90,17 @@ def _history_lock(mode: int):
 
 def append_history(job_title: str, job_posting_text: str, evaluation: dict) -> dict:
     entry = build_history_entry(job_title, job_posting_text, evaluation)
-    with _history_lock(fcntl.LOCK_EX), HISTORY_PATH.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    line = json.dumps(entry, ensure_ascii=False) + "\n"
+    with _history_lock(fcntl.LOCK_EX):
+        size_before = HISTORY_PATH.stat().st_size if HISTORY_PATH.exists() else 0
+        try:
+            with HISTORY_PATH.open("a", encoding="utf-8") as f:
+                f.write(line)
+        except BaseException:
+            # 途中まで書かれた行が残ると以後の読み込みがすべて失敗するため、追記前に戻す
+            if HISTORY_PATH.exists():
+                os.truncate(HISTORY_PATH, size_before)
+            raise
     return entry
 
 

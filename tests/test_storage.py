@@ -69,6 +69,42 @@ def test_profile_save_replaces_file_atomically(isolated_data_dir, monkeypatch, p
     assert [p for p in storage.DATA_DIR.iterdir() if p.suffix == ".tmp"] == []
 
 
+class _HalfWritingFile:
+    """書き込みの途中でディスク不足になった状況を再現する（前半だけ書いて失敗する）。"""
+
+    def __init__(self, real):
+        self._real = real
+
+    def write(self, s):
+        self._real.write(s[: len(s) // 2])
+        self._real.flush()
+        raise OSError(28, "No space left on device")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return self._real.__exit__(*exc)
+
+
+def test_append_history_failure_leaves_no_partial_line(history_entry_id, monkeypatch):
+    """壊れた行が残ると、以後load_historyもupdate_history_outcomeも失敗し続けるため、
+    追記に失敗したら追記前の状態に戻すこと。"""
+    original = storage.HISTORY_PATH.read_bytes()
+    real_open = Path.open
+
+    def half_writing_open(self, mode="r", *args, **kwargs):
+        f = real_open(self, mode, *args, **kwargs)
+        return _HalfWritingFile(f) if mode == "a" else f
+
+    with monkeypatch.context() as m, pytest.raises(OSError, match="No space left"):
+        m.setattr(Path, "open", half_writing_open)
+        storage.append_history("案件B", "求人票", {"fit_score": 1})
+
+    assert storage.HISTORY_PATH.read_bytes() == original
+    assert [e["id"] for e in storage.load_history()] == [history_entry_id]
+
+
 def test_load_history_empty_when_no_data(isolated_data_dir):
     assert storage.load_history() == []
 
