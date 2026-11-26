@@ -82,8 +82,13 @@ function wireHistoryContent(container) {
     var reasonInput = control.querySelector('.reason-input');
     var errorEl = control.querySelector('.outcome-error');
 
-    select.dataset.savedValue = select.value;
-    reasonInput.dataset.savedValue = reasonInput.value;
+    // savedValue: サーバーへの保存が完了した値（保存失敗時の戻し先）。
+    // queuedValue: 最後に送信待ちに積んだ値（変更の有無の判定基準）。保存中の値と
+    // 比べないと、保存中に元の値へ戻した入力が「変更なし」扱いになり送られない。
+    [select, reasonInput].forEach(function (el) {
+      el.dataset.savedValue = el.value;
+      el.dataset.queuedValue = el.value;
+    });
 
     function applyBadge(outcome) {
       var badge = control.closest('details').querySelector('.outcome-badge');
@@ -98,6 +103,13 @@ function wireHistoryContent(container) {
     function queueSave(triggerEl) {
       var outcome = select.value;
       var reason = reasonInput.value;
+      // 変更した項目だけを送る。開いたままの画面の古い値で、別の場所（MCPサーバー等）
+      // から記録された選考結果・理由メモを上書きしないため。
+      var outcomeChanged = outcome !== select.dataset.queuedValue;
+      var reasonChanged = reason !== reasonInput.dataset.queuedValue;
+      if (!outcomeChanged && !reasonChanged) return;
+      select.dataset.queuedValue = outcome;
+      reasonInput.dataset.queuedValue = reason;
 
       if (window.JOBFIT_PUBLIC_MODE) {
         JobFitStorage.updateHistoryOutcome(entryId, outcome, reason);
@@ -122,21 +134,31 @@ function wireHistoryContent(container) {
       // キュー済みリクエストの値を上書きしてしまわないようにするため。
       chain = chain.then(function () {
         var formData = new FormData();
-        formData.append('outcome', outcome);
-        formData.append('reason', reason);
+        if (outcomeChanged) formData.append('outcome', outcome);
+        if (reasonChanged) formData.append('reason', reason);
 
         return postAjax('/history/' + entryId + '/outcome', formData)
           .then(function (res) {
             if (!res.ok) throw new Error('save failed');
-            applyBadge(outcome);
-            select.dataset.savedValue = outcome;
-            reasonInput.dataset.savedValue = reason;
+            if (outcomeChanged) {
+              applyBadge(outcome);
+              select.dataset.savedValue = outcome;
+            }
+            if (reasonChanged) reasonInput.dataset.savedValue = reason;
             errorEl.hidden = true;
           })
           .catch(function () {
-            // 失敗した保存を引き起こした側のフィールドだけ戻す。もう一方が
-            // 未送信の入力中の値を持っている場合、それを消してしまわないため。
-            triggerEl.value = triggerEl.dataset.savedValue;
+            [[select, outcomeChanged, outcome], [reasonInput, reasonChanged, reason]].forEach(function (f) {
+              var el = f[0];
+              // 同じ項目の後続の保存が積まれている場合は、その結果に任せて何も戻さない
+              // （戻すと、後続の保存が成功しても画面だけ古い値のまま再送されなくなる）。
+              if (!f[1] || el.dataset.queuedValue !== f[2]) return;
+              // 次の操作で再送されるよう、判定基準を保存済みの値に戻す。
+              el.dataset.queuedValue = el.dataset.savedValue;
+              // 画面の値は、失敗した保存を引き起こした側のフィールドだけ戻す。もう一方が
+              // 未送信の入力中の値を持っている場合、それを消してしまわないため。
+              if (el === triggerEl) el.value = el.dataset.savedValue;
+            });
             errorEl.hidden = false;
           });
       });
@@ -146,7 +168,7 @@ function wireHistoryContent(container) {
       queueSave(select);
     });
     reasonInput.addEventListener('blur', function () {
-      if (reasonInput.value !== reasonInput.dataset.savedValue) queueSave(reasonInput);
+      queueSave(reasonInput);
     });
   });
 

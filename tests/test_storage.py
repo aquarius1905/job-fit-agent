@@ -1,5 +1,8 @@
+import fcntl
 import json
+import threading
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -38,6 +41,32 @@ def test_work_style_roundtrip(isolated_data_dir):
     assert storage.load_work_style() == {}
     storage.save_work_style({"rate_min": "1000"})
     assert storage.load_work_style() == {"rate_min": "1000"}
+
+
+@pytest.mark.parametrize(
+    ("path_attr", "save"),
+    [
+        ("SKILL_SHEET_PATH", lambda: storage.save_skill_sheet("新しい経歴")),
+        ("WORK_STYLE_PATH", lambda: storage.save_work_style({"rate_min": "2000"})),
+    ],
+)
+def test_profile_save_replaces_file_atomically(isolated_data_dir, monkeypatch, path_attr, save):
+    """MCPサーバーが別プロセスで読むため、書きかけの内容が見えないよう、
+    一時ファイルに書き切ってから置き換えること（置き換え前に失敗したら元の内容が残る）。"""
+    path = getattr(storage, path_attr)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("元の内容", encoding="utf-8")
+
+    def fail_replace(self, target):
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(Path, "replace", fail_replace)
+
+    with pytest.raises(OSError, match="replace failed"):
+        save()
+
+    assert path.read_text(encoding="utf-8") == "元の内容"
+    assert [p for p in storage.DATA_DIR.iterdir() if p.suffix == ".tmp"] == []
 
 
 def test_load_history_empty_when_no_data(isolated_data_dir):
@@ -123,6 +152,74 @@ def test_update_history_outcome_defaults_reason_to_empty(two_history_entries):
     entries = storage.load_history()
     by_id = {e["id"]: e for e in entries}
     assert by_id[entry_id]["outcome_reason"] == ""
+
+
+def test_update_history_outcome_none_reason_keeps_existing(two_history_entries):
+    entry_id = storage.load_history()[0]["id"]  # 案件B
+    storage.update_history_outcome(entry_id, "エントリー中", "単価交渉中")
+
+    storage.update_history_outcome(entry_id, "オファー", None)
+
+    entry = {e["id"]: e for e in storage.load_history()}[entry_id]
+    assert entry["outcome"] == "オファー"
+    assert entry["outcome_reason"] == "単価交渉中"
+
+
+def test_update_history_outcome_none_outcome_keeps_existing(two_history_entries):
+    entry_id = storage.load_history()[0]["id"]  # 案件B
+    storage.update_history_outcome(entry_id, "オファー", "")
+
+    storage.update_history_outcome(entry_id, None, "単価で合意")
+
+    entry = {e["id"]: e for e in storage.load_history()}[entry_id]
+    assert entry["outcome"] == "オファー"
+    assert entry["outcome_reason"] == "単価で合意"
+
+
+@contextmanager
+def _hold_history_lock():
+    lock_path = storage.HISTORY_PATH.with_name(storage.HISTORY_PATH.name + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "w", encoding="utf-8") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def _run_in_thread(fn) -> tuple[threading.Thread, threading.Event]:
+    done = threading.Event()
+
+    def _target():
+        fn()
+        done.set()
+
+    thread = threading.Thread(target=_target)
+    thread.start()
+    return thread, done
+
+
+def test_append_history_waits_for_history_lock(isolated_data_dir):
+    """update_history_outcomeの読み取り→置き換えの間に追記が割り込むと、
+    追記した行が置き換えで消えるため、追記も同じロックを取って待つこと。"""
+    with _hold_history_lock():
+        thread, done = _run_in_thread(lambda: storage.append_history("案件A", "求人票", {"fit_score": 1}))
+        assert not done.wait(0.3)
+    thread.join(5)
+    assert done.is_set()
+    assert len(storage.load_history()) == 1
+
+
+def test_load_history_waits_for_history_lock(history_entry_id):
+    """書き込み中の不完全な行を読まないよう、読み込みも同じロックの下で行うこと。"""
+    result = []
+    with _hold_history_lock():
+        thread, done = _run_in_thread(lambda: result.extend(storage.load_history()))
+        assert not done.wait(0.3)
+    thread.join(5)
+    assert done.is_set()
+    assert result[0]["id"] == history_entry_id
 
 
 def test_update_history_outcome_unknown_id_returns_false(history_entry_id):

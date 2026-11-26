@@ -13,6 +13,7 @@ import os
 import secrets
 import tempfile
 import uuid
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -24,6 +25,8 @@ PUBLIC_USAGE_PATH = DATA_DIR / "public_usage.json"
 TELEMETRY_PATH = DATA_DIR / "telemetry.jsonl"
 TELEMETRY_SALT_PATH = DATA_DIR / "telemetry_salt.txt"
 
+OUTCOME_OPTIONS = ["エントリー見送り", "エントリー中", "書類選考で見送り", "商談で見送り", "オファー", "オファー辞退"]
+
 
 def _ensure_parent(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -31,7 +34,7 @@ def _ensure_parent(path: Path) -> None:
 
 def save_skill_sheet(text: str) -> None:
     _ensure_parent(SKILL_SHEET_PATH)
-    SKILL_SHEET_PATH.write_text(text, encoding="utf-8")
+    _atomic_write_text(text, SKILL_SHEET_PATH)
 
 
 def load_skill_sheet() -> str | None:
@@ -42,7 +45,7 @@ def load_skill_sheet() -> str | None:
 
 def save_work_style(data: dict) -> None:
     _ensure_parent(WORK_STYLE_PATH)
-    WORK_STYLE_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    _atomic_write_text(json.dumps(data, ensure_ascii=False, indent=2), WORK_STYLE_PATH)
 
 
 def load_work_style() -> dict:
@@ -68,10 +71,26 @@ def build_history_entry(job_title: str, job_posting_text: str, evaluation: dict)
     }
 
 
+@contextmanager
+def _history_lock(mode: int):
+    """history.jsonlの読み書きを、Web版とMCPサーバーのプロセス間で排他制御する。
+
+    追記がupdate_history_outcomeの読み取り→置き換えの間に割り込むと、置き換えで
+    追記した行が消えるため、追記・読み込み・更新のすべてがこのロックを通る。
+    """
+    _ensure_parent(HISTORY_PATH)
+    lock_path = HISTORY_PATH.with_name(HISTORY_PATH.name + ".lock")
+    with open(lock_path, "a", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file, mode)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file, fcntl.LOCK_UN)
+
+
 def append_history(job_title: str, job_posting_text: str, evaluation: dict) -> dict:
     entry = build_history_entry(job_title, job_posting_text, evaluation)
-    _ensure_parent(HISTORY_PATH)
-    with HISTORY_PATH.open("a", encoding="utf-8") as f:
+    with _history_lock(fcntl.LOCK_EX), HISTORY_PATH.open("a", encoding="utf-8") as f:
         f.write(json.dumps(entry, ensure_ascii=False) + "\n")
     return entry
 
@@ -80,7 +99,7 @@ def load_history() -> list[dict]:
     if not HISTORY_PATH.exists():
         return []
     entries = []
-    with HISTORY_PATH.open(encoding="utf-8") as f:
+    with _history_lock(fcntl.LOCK_SH), HISTORY_PATH.open(encoding="utf-8") as f:
         for line in f:
             line = line.strip()
             if line:
@@ -89,45 +108,39 @@ def load_history() -> list[dict]:
     return entries
 
 
-def update_history_outcome(entry_id: str, outcome: str, reason: str = "") -> bool:
+def update_history_outcome(entry_id: str, outcome: str | None, reason: str | None = "") -> bool:
     """指定したidの履歴エントリのoutcome/outcome_reasonを更新する。該当エントリがあればTrueを返す。
 
-    読み取り→更新→書き込みの間に他のリクエスト（例: ブラウザの複数タブ）が割り込んで
-    互いの更新を上書きしてしまわないよう、ファイルロックで排他制御する。
+    outcome・reasonにNoneを渡すと、その項目は記録済みの値を変更しない。
     """
     if not HISTORY_PATH.exists():
         return False
 
-    _ensure_parent(HISTORY_PATH)
-    lock_path = HISTORY_PATH.with_name(HISTORY_PATH.name + ".lock")
+    with _history_lock(fcntl.LOCK_EX):
+        if not HISTORY_PATH.exists():
+            return False
 
-    with open(lock_path, "w", encoding="utf-8") as lock_file:
-        fcntl.flock(lock_file, fcntl.LOCK_EX)
-        try:
-            if not HISTORY_PATH.exists():
-                return False
-
-            entries = []
-            found = False
-            with HISTORY_PATH.open(encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    entry = json.loads(line)
-                    if entry.get("id") == entry_id:
+        entries = []
+        found = False
+        with HISTORY_PATH.open(encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                entry = json.loads(line)
+                if entry.get("id") == entry_id:
+                    if outcome is not None:
                         entry["outcome"] = outcome
+                    if reason is not None:
                         entry["outcome_reason"] = reason
-                        found = True
-                    entries.append(entry)
+                    found = True
+                entries.append(entry)
 
-            if not found:
-                return False
+        if not found:
+            return False
 
-            _atomic_write_jsonl(entries, HISTORY_PATH)
-            return True
-        finally:
-            fcntl.flock(lock_file, fcntl.LOCK_UN)
+        _atomic_write_jsonl(entries, HISTORY_PATH)
+        return True
 
 
 def increment_public_usage(limit: int, today: str) -> bool:
@@ -212,18 +225,20 @@ def append_telemetry(event: str, **fields: object) -> None:
 
 
 def _atomic_write_jsonl(entries: list[dict], path: Path) -> None:
-    """entriesを一時ファイルに書き出してからpathへ置き換える。
+    _atomic_write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries), path)
 
-    直接pathへ書き込むと、途中でプロセスが落ちた場合に
-    履歴ファイル全体が壊れる/失われる恐れがあるため、書き込みが
-    完全に終わってから（同一ディレクトリ内での）アトミックな
-    置き換えを行う。
+
+def _atomic_write_text(text: str, path: Path) -> None:
+    """textを一時ファイルに書き出してからpathへ置き換える。
+
+    直接pathへ書き込むと、途中でプロセスが落ちた場合にファイル全体が壊れる/失われるうえ、
+    別プロセス（MCPサーバー）が書きかけの内容を読む恐れがあるため、書き込みが
+    完全に終わってから（同一ディレクトリ内での）アトミックな置き換えを行う。
     """
-    fd, tmp_path = tempfile.mkstemp(dir=path.parent, prefix=".history-", suffix=".tmp")
+    fd, tmp_path = tempfile.mkstemp(dir=path.parent, prefix=f".{path.stem}-", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            for entry in entries:
-                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            f.write(text)
         Path(tmp_path).replace(path)
     except BaseException:
         Path(tmp_path).unlink(missing_ok=True)

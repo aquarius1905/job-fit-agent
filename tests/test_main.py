@@ -908,6 +908,52 @@ def test_set_history_outcome_saves_reason(history_entry_id):
     assert storage.load_history()[0]["outcome_reason"] == "他候補者との比較の上、お見送り"
 
 
+def test_set_history_outcome_without_reason_keeps_existing_reason(history_entry_id):
+    """理由欄を変更していない画面（MCPで記録する前に開いたままの画面など）から選考結果だけ
+    変えた場合に、記録済みの理由メモを古い値で上書きしないこと。"""
+    storage.update_history_outcome(history_entry_id, "書類選考で見送り", "経験年数不足")
+
+    res = client.post(
+        f"/history/{history_entry_id}/outcome",
+        data={"outcome": "商談で見送り"},
+        headers={"X-Requested-With": "fetch"},
+    )
+
+    assert res.status_code == 200
+    entry = storage.load_history()[0]
+    assert entry["outcome"] == "商談で見送り"
+    assert entry["outcome_reason"] == "経験年数不足"
+
+
+def test_set_history_outcome_without_outcome_keeps_existing_outcome(history_entry_id):
+    """選考結果欄を変更していない画面（MCPで記録する前に開いたままの画面など）から理由だけ
+    編集した場合に、記録済みの選考結果を古い値で上書きしないこと。"""
+    storage.update_history_outcome(history_entry_id, "オファー", "")
+
+    res = client.post(
+        f"/history/{history_entry_id}/outcome",
+        data={"reason": "単価で合意"},
+        headers={"X-Requested-With": "fetch"},
+    )
+
+    assert res.status_code == 200
+    entry = storage.load_history()[0]
+    assert entry["outcome"] == "オファー"
+    assert entry["outcome_reason"] == "単価で合意"
+
+
+def test_set_history_outcome_empty_reason_clears_reason(history_entry_id):
+    storage.update_history_outcome(history_entry_id, "書類選考で見送り", "経験年数不足")
+
+    client.post(
+        f"/history/{history_entry_id}/outcome",
+        data={"outcome": "書類選考で見送り", "reason": ""},
+        headers={"X-Requested-With": "fetch"},
+    )
+
+    assert storage.load_history()[0]["outcome_reason"] == ""
+
+
 def test_history_page_shows_saved_reason(history_entry_id):
     storage.update_history_outcome(history_entry_id, "商談で見送り", "他候補者との比較の上、お見送り")
 

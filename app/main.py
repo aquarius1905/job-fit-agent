@@ -20,7 +20,7 @@ JST = ZoneInfo("Asia/Tokyo")
 RATE_OPTIONS = list(range(1000, 10001, 500))
 REMOTE_OPTIONS = ["フルリモート", "一部リモート", "常駐"]
 WEEKLY_DAYS_OPTIONS = ["週1日", "週2日", "週3日", "週4日", "週5日(フルタイム)"]
-OUTCOME_OPTIONS = ["エントリー見送り", "エントリー中", "書類選考で見送り", "商談で見送り", "オファー", "オファー辞退"]
+OUTCOME_OPTIONS = storage.OUTCOME_OPTIONS
 
 # ホスティングしてお試し利用者に公開する時だけ1を設定する。
 # この場合、スキルシート・働き方の希望条件・履歴はサーバーに保存せず、
@@ -432,7 +432,11 @@ async def history_render(
 
 
 @app.post("/history/{entry_id}/outcome")
-async def set_history_outcome(request: Request, entry_id: str, outcome: str = Form(""), reason: str = Form("")):
+async def set_history_outcome(
+    request: Request, entry_id: str, outcome: str | None = Form(None), reason: str | None = Form(None)
+):
+    """送らなかった項目は記録済みの値を残す。画面を開いたままの間にMCPサーバー等から
+    記録された値を、画面に表示されている古い値で上書きしないため。"""
     if PUBLIC_MODE:
         # PUBLIC_MODEでは履歴はブラウザ側にしかないため、サーバー側の共有ファイルには
         # 一切書き込まない（他の保存系エンドポイントと同じ方針）。

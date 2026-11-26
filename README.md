@@ -44,7 +44,7 @@
 ## セットアップ
 
 ```bash
-python3 -m venv .venv
+python3.13 -m venv .venv  # 3.14ではMCPサーバー用・開発用の依存関係（requirements-mcp.txt / requirements-dev.txt）がFastAPIと衝突してインストールできない
 .venv/bin/pip install -r requirements.txt
 cp .env.example .env  # ANTHROPIC_API_KEY を設定
 ```
@@ -71,6 +71,42 @@ http://127.0.0.1:8000 を開く。
 
 `PUBLIC_MODE=1`はDockerfileに固定済み（スキルシート・履歴はブラウザ側保存に切り替わる）。
 `--max-instances=1`など複数インスタンス化できない理由はスクリプト内のコメントを参照。
+
+## Claude Codeから使う（MCPサーバー）
+
+Web画面を開かずに、Claude Codeから案件の判定・応募文の取得・履歴の確認・選考結果の記録ができる。スキルシート・働き方の希望条件・履歴は、Web版（個人利用モード）と同じ `data/` を使う。スキルシートは先にWeb版の `/skill-sheet` で登録しておく。
+
+```bash
+.venv/bin/pip install -r requirements-mcp.txt
+```
+
+Claude Codeへの登録（`/path/to/job-fit-agent` はこのリポジトリの絶対パスに置き換える）:
+
+```bash
+claude mcp add job-fit-agent \
+  -e PYTHONPATH=/path/to/job-fit-agent \
+  -- /path/to/job-fit-agent/.venv/bin/python -P -m mcp_server.server
+```
+
+`-P` は外さないこと。Claude Codeは作業中のディレクトリでMCPサーバーを起動するため、`-P` がないと、そのディレクトリにある別プロジェクトの `app/` が読み込まれて起動に失敗する。
+
+`ANTHROPIC_API_KEY` は `.env` から読み込まれるため、`-e` で渡す必要はない（渡すとClaude Codeの設定ファイルに平文で残る）。ただし、Claude Codeを起動したシェルで `ANTHROPIC_API_KEY`・`ANTHROPIC_BASE_URL`・`CLAUDE_MODEL` が設定されていると、MCPサーバーにも引き継がれ、`.env` より優先される（Web版と同じ挙動）。どのディレクトリからでも使いたい場合は `-s user` を付ける。
+
+| ツール | 内容 |
+|---|---|
+| `evaluate_job` | 求人票を判定し、必須・歓迎スキルごとの○△×と根拠、総合スコア、懸念点、確認質問を返す。結果は履歴に保存され、`history_id` が返る |
+| `generate_application` | 応募文を返す。判定済みの案件は `history_id` を渡せばAPIを呼ばずに保存済みの応募文を返す |
+| `list_history` | 判定履歴を日付順またはスコア順で、件数を指定して返す |
+| `record_result` | 履歴の案件に選考結果（Web版と同じ6種類）とメモを記録する。誤って記録した場合は「未記録に戻す」で取り消せる（メモも消える） |
+
+使い方の例（Claude Codeにそのまま話しかける）:
+
+```
+この求人票を判定して: （求人票の本文を貼り付け）
+さっきの案件の応募文を出して
+スコアの高い順に判定履歴を5件見せて
+〇〇社の案件は書類選考で見送りだった。理由は経験年数不足で記録して
+```
 
 ## 使い方
 

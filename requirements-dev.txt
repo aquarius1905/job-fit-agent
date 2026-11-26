@@ -1,3 +1,4 @@
--r requirements.txt
+-r requirements-mcp.txt
 ruff==0.16.3
 pytest==8.3.4
+httpx==0.28.1
