@@ -7,11 +7,23 @@
 # 上限を上げると「1日20回まで」の制約がインスタンス数倍に緩んでしまう。
 # 複数インスタンスに対応させるには、これらの状態をFirestore等の
 # 共有ストレージに移す作り替えが別途必要（フェーズ3のマルチユーザー化と合わせて検討）。
+#
+# Claude APIへはAPIキーではなくWorkload Identity Federationで認証する。
+# 割り当てたサービスアカウントのIDトークンを、Claude Consoleで登録した
+# フェデレーションルールで短命のアクセストークンに交換する（app/llm.py）。
 set -euo pipefail
 
-# PROJECT_IDは環境変数必須（未設定なら現在のgcloud configから取得を試みる）。
-# 決め打ちにしないのは、このリポジトリがライセンスなしのPublicリポジトリで、
-# GCPプロジェクトIDをコードに残したくないため。
+cd "$(dirname "$0")/.."
+
+# ID類は秘密情報ではないが、ライセンスなしのPublicリポジトリに組織固有の値を
+# 残さないため、git管理外の.env.deployから読み込む（.env.deploy.exampleを参照）。
+if [ -f .env.deploy ]; then
+  set -a
+  # shellcheck disable=SC1091
+  source .env.deploy
+  set +a
+fi
+
 PROJECT_ID="${PROJECT_ID:-$(gcloud config get-value project 2>/dev/null)}"
 if [ -z "${PROJECT_ID}" ]; then
   echo "PROJECT_IDが未設定です。環境変数PROJECT_IDを指定するか、gcloud config set projectで設定してください。" >&2
@@ -19,6 +31,15 @@ if [ -z "${PROJECT_ID}" ]; then
 fi
 REGION="${REGION:-asia-northeast1}"
 
+for name in ANTHROPIC_FEDERATION_RULE_ID ANTHROPIC_ORGANIZATION_ID ANTHROPIC_SERVICE_ACCOUNT_ID ANTHROPIC_WORKSPACE_ID; do
+  if [ -z "${!name:-}" ]; then
+    echo "${name}が未設定です。.env.deploy.exampleを.env.deployにコピーして設定してください。" >&2
+    exit 1
+  fi
+done
+
+# --clear-secrets: 以前のAPIキー方式のANTHROPIC_API_KEYが残っていると、
+# app/llm.pyがそちらを優先してしまうため、毎回外しておく。
 gcloud run deploy job-fit-agent \
   --source . \
   --project="${PROJECT_ID}" \
@@ -26,4 +47,6 @@ gcloud run deploy job-fit-agent \
   --allow-unauthenticated \
   --max-instances=1 \
   --min-instances=0 \
-  --set-secrets=ANTHROPIC_API_KEY=anthropic-api-key:latest
+  --service-account="job-fit-agent-runner@${PROJECT_ID}.iam.gserviceaccount.com" \
+  --clear-secrets \
+  --set-env-vars="ANTHROPIC_FEDERATION_RULE_ID=${ANTHROPIC_FEDERATION_RULE_ID},ANTHROPIC_ORGANIZATION_ID=${ANTHROPIC_ORGANIZATION_ID},ANTHROPIC_SERVICE_ACCOUNT_ID=${ANTHROPIC_SERVICE_ACCOUNT_ID},ANTHROPIC_WORKSPACE_ID=${ANTHROPIC_WORKSPACE_ID}"

@@ -1,5 +1,7 @@
+import anthropic
 import pytest
 
+from app import llm
 from app.llm import (
     _cap_fit_score_for_unmet_conditions,
     _enforce_experience_thresholds,
@@ -171,3 +173,99 @@ def test_build_request_kwargs_profile_block_is_identical_across_postings():
     a = build_request_kwargs("シート", "条件", "求人A")["messages"][0]["content"][0]
     b = build_request_kwargs("シート", "条件", "求人B")["messages"][0]["content"][0]
     assert a == b
+
+
+_FEDERATION_ENV = {
+    "ANTHROPIC_FEDERATION_RULE_ID": "fdrl_test",
+    "ANTHROPIC_ORGANIZATION_ID": "00000000-0000-0000-0000-000000000000",
+    "ANTHROPIC_SERVICE_ACCOUNT_ID": "svac_test",
+    "ANTHROPIC_WORKSPACE_ID": "wrkspc_test",
+}
+
+
+@pytest.fixture
+def clean_auth_env(monkeypatch):
+    for name in ["ANTHROPIC_API_KEY", *_FEDERATION_ENV]:
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture
+def fake_sdk(monkeypatch):
+    """Anthropic / WorkloadIdentityCredentialsに渡された引数を記録する。"""
+    calls = {}
+    monkeypatch.setattr(llm, "Anthropic", lambda **kw: calls.setdefault("client", kw))
+    monkeypatch.setattr(
+        llm, "WorkloadIdentityCredentials", lambda **kw: calls.setdefault("wif", kw) and "WIF"
+    )
+    return calls
+
+
+def test_create_client_strips_whitespace_from_api_key(clean_auth_env, monkeypatch, fake_sdk):
+    """Secret Managerに末尾の改行ごと登録されたキーは不正なヘッダー値になり、
+    「Connection error.」で全判定が失敗するため、前後の空白・改行を除いて使うこと。"""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test\n")
+
+    llm._create_client()
+
+    assert fake_sdk["client"] == {"api_key": "sk-ant-test"}
+
+
+def test_create_client_uses_workload_identity_without_api_key(clean_auth_env, monkeypatch, fake_sdk):
+    for name, value in _FEDERATION_ENV.items():
+        monkeypatch.setenv(name, value)
+
+    llm._create_client()
+
+    assert fake_sdk["client"] == {"credentials": "WIF"}
+    assert fake_sdk["wif"] == {
+        "identity_token_provider": llm._fetch_gcp_identity_token,
+        "federation_rule_id": "fdrl_test",
+        "organization_id": "00000000-0000-0000-0000-000000000000",
+        "service_account_id": "svac_test",
+        "workspace_id": "wrkspc_test",
+    }
+
+
+def test_create_client_falls_back_to_cli_sign_in(clean_auth_env, fake_sdk):
+    """キーもフェデレーションの設定もなければ、ant auth loginで保存された認証情報を
+    SDKに解決させる（ローカルでAPIキーを持たずに使うため）。"""
+    llm._create_client()
+
+    assert fake_sdk["client"] == {}
+
+
+def test_create_client_without_any_credentials_explains_how_to_sign_in(clean_auth_env, monkeypatch):
+    def _no_profile(**kw):
+        raise anthropic.AnthropicError("Config file not found at ~/.config/anthropic/configs/default.json")
+
+    monkeypatch.setattr(llm, "Anthropic", _no_profile)
+
+    with pytest.raises(RuntimeError, match="ant auth login"):
+        llm._create_client()
+
+
+def test_fetch_gcp_identity_token_requests_metadata_server(monkeypatch):
+    seen = {}
+
+    class _Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            return b"header.payload.signature\n"
+
+    def fake_urlopen(request, timeout):
+        seen["url"] = request.full_url
+        seen["flavor"] = request.get_header("Metadata-flavor")
+        return _Response()
+
+    monkeypatch.setattr(llm.urllib.request, "urlopen", fake_urlopen)
+
+    assert llm._fetch_gcp_identity_token() == "header.payload.signature"
+    assert seen["url"].startswith("http://metadata.google.internal/")
+    assert "audience=https://api.anthropic.com" in seen["url"]
+    assert "format=full" in seen["url"]
+    assert seen["flavor"] == "Google"

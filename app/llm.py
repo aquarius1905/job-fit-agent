@@ -4,8 +4,9 @@ from __future__ import annotations
 import json
 import logging
 import os
+import urllib.request
 
-from anthropic import Anthropic
+from anthropic import Anthropic, AnthropicError, WorkloadIdentityCredentials
 
 from app.rate_estimate import HOURS_PER_MONTH
 
@@ -275,16 +276,57 @@ def _log_usage(response) -> None:
     )
 
 
-def evaluate(skill_sheet_text: str, work_style_text: str, job_posting_text: str) -> dict:
-    api_key = os.environ.get("ANTHROPIC_API_KEY")
-    if not api_key:
-        raise RuntimeError(
-            "ANTHROPIC_API_KEY が設定されていません。"
-            "ローカル環境では.envに、Cloud Run等にデプロイする場合は"
-            "環境変数またはSecret Managerに設定してください。"
+_GCP_IDENTITY_TOKEN_URL = (
+    "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity"
+    "?audience=https://api.anthropic.com&format=full"
+)
+
+
+def _fetch_gcp_identity_token() -> str:
+    """Cloud Runのメタデータサーバーから、割り当てたサービスアカウントのIDトークンを取得する。
+
+    format=fullはフェデレーションルールで照合するemailクレームを含めるために必要。
+    """
+    request = urllib.request.Request(_GCP_IDENTITY_TOKEN_URL, headers={"Metadata-Flavor": "Google"})
+    with urllib.request.urlopen(request, timeout=10) as response:
+        return response.read().decode().strip()
+
+
+def _create_client() -> Anthropic:
+    """Cloud RunではWorkload Identity Federation、ローカルではant auth loginの認証情報で認証する。
+
+    ANTHROPIC_API_KEYが設定されていればそれを最優先で使う。
+    """
+    # 末尾の改行が混ざったキーは不正なヘッダー値になり「Connection error.」で失敗するため除去する
+    api_key = (os.environ.get("ANTHROPIC_API_KEY") or "").strip()
+    if api_key:
+        return Anthropic(api_key=api_key)
+
+    federation_rule_id = os.environ.get("ANTHROPIC_FEDERATION_RULE_ID")
+    if federation_rule_id:
+        return Anthropic(
+            credentials=WorkloadIdentityCredentials(
+                identity_token_provider=_fetch_gcp_identity_token,
+                federation_rule_id=federation_rule_id,
+                organization_id=os.environ["ANTHROPIC_ORGANIZATION_ID"],
+                service_account_id=os.environ.get("ANTHROPIC_SERVICE_ACCOUNT_ID"),
+                workspace_id=os.environ.get("ANTHROPIC_WORKSPACE_ID"),
+            )
         )
 
-    client = Anthropic(api_key=api_key)
+    try:
+        return Anthropic()
+    except AnthropicError as e:
+        raise RuntimeError(
+            "Claude APIの認証情報が見つかりません。ローカル環境では `ant auth login` を実行してください"
+            "（ログインの有効期限が切れた場合も同じです）。"
+            "Cloud RunではANTHROPIC_FEDERATION_RULE_ID等のWorkload Identity Federation用の"
+            f"環境変数を設定してください。（詳細: {e}）"
+        ) from e
+
+
+def evaluate(skill_sheet_text: str, work_style_text: str, job_posting_text: str) -> dict:
+    client = _create_client()
 
     response = client.messages.create(
         **build_request_kwargs(skill_sheet_text, work_style_text, job_posting_text)

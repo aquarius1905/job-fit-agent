@@ -46,8 +46,12 @@
 ```bash
 python3.13 -m venv .venv  # 3.14ではMCPサーバー用・開発用の依存関係（requirements-mcp.txt / requirements-dev.txt）がFastAPIと衝突してインストールできない
 .venv/bin/pip install -r requirements.txt
-cp .env.example .env  # ANTHROPIC_API_KEY を設定
+cp .env.example .env  # モデルを変える場合などに使う（APIキーは不要）
+brew install anthropics/tap/ant
+ant auth login  # Claude APIへの認証。ブラウザでログインする
 ```
+
+Claude APIへはAPIキーではなく、`ant auth login` で保存されたログイン情報で認証する。ログインには有効期限があり、期限が切れると判定時に「`ant auth login` を実行してください」というエラーになるので、もう一度ログインする。`.env` などで `ANTHROPIC_API_KEY` を設定した場合は、そちらが優先される。
 
 開発時（lintを使う場合）は代わりに `requirements-dev.txt` を使う。
 
@@ -66,8 +70,11 @@ http://127.0.0.1:8000 を開く。
 ## Cloud Runへのデプロイ（お試し公開用）
 
 ```bash
+cp .env.deploy.example .env.deploy  # フェデレーションルール等のIDを設定
 ./scripts/deploy-cloud-run.sh
 ```
+
+Cloud RunからClaude APIへは、APIキーではなくWorkload Identity Federationで認証する。Cloud Runに割り当てたGoogleサービスアカウントのIDトークンを、Claude Consoleで登録したフェデレーションルールで短命のアクセストークンに交換するため、保管するシークレットはない。事前に、Claude Consoleの「Workload identity」でGoogle Cloud用のフェデレーションルールを作成しておく。
 
 `PUBLIC_MODE=1`はDockerfileに固定済み（スキルシート・履歴はブラウザ側保存に切り替わる）。
 `--max-instances=1`など複数インスタンス化できない理由はスクリプト内のコメントを参照。
@@ -90,7 +97,7 @@ claude mcp add job-fit-agent \
 
 `-P` は外さないこと。Claude Codeは作業中のディレクトリでMCPサーバーを起動するため、`-P` がないと、そのディレクトリにある別プロジェクトの `app/` が読み込まれて起動に失敗する。
 
-`ANTHROPIC_API_KEY` は `.env` から読み込まれるため、`-e` で渡す必要はない（渡すとClaude Codeの設定ファイルに平文で残る）。ただし、Claude Codeを起動したシェルで `ANTHROPIC_API_KEY`・`ANTHROPIC_BASE_URL`・`CLAUDE_MODEL` が設定されていると、MCPサーバーにも引き継がれ、`.env` より優先される（Web版と同じ挙動）。どのディレクトリからでも使いたい場合は `-s user` を付ける。
+認証はWeb版と同じく `ant auth login` のログイン情報を使うため、APIキーを `-e` で渡す必要はない（渡すとClaude Codeの設定ファイルに平文で残る）。ただし、Claude Codeを起動したシェルで `ANTHROPIC_API_KEY`・`ANTHROPIC_BASE_URL`・`CLAUDE_MODEL` が設定されていると、MCPサーバーにも引き継がれ、ログイン情報や `.env` より優先される（Web版と同じ挙動）。どのディレクトリからでも使いたい場合は `-s user` を付ける。
 
 | ツール | 内容 |
 |---|---|
